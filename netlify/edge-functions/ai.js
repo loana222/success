@@ -1,6 +1,7 @@
 // Серверная функция Success (Netlify Edge Function).
 // Ключ ИИ хранится только в переменных окружения Netlify и никогда не попадает в браузер.
-// Поддерживаются два провайдера: Anthropic (Claude) и OpenAI. Используется тот, чей ключ задан.
+// Поддерживаются Google Gemini и Groq (есть бесплатные лимиты), а также Claude и OpenAI.
+// Можно задать несколько ключей: если один сервис не ответит, запрос уйдёт к следующему.
 
 const WIN = 10 * 60 * 1000; // окно для лимита, 10 минут
 const hits = new Map();
@@ -55,29 +56,57 @@ async function callAnthropic(key, messages) {
   return (d.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
 }
 
-async function callOpenAI(key, messages) {
-  const r = await fetch("https://api.openai.com/v1/chat/completions", {
+// Любой сервис с OpenAI-совместимым API: OpenAI, Google Gemini, Groq.
+async function callCompat(p, key, messages) {
+  const r = await fetch(p.url, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
-    body: JSON.stringify({ model: env("OPENAI_MODEL") || "gpt-4o-mini", messages, max_tokens: 3000, temperature: 0.7 }),
+    body: JSON.stringify({ model: env(p.modelVar) || p.model, messages, max_tokens: 4000, temperature: 0.7 }),
   });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
-    const msg = String(d?.error?.message || "");
-    console.log("OpenAI error", r.status, msg);
-    if (r.status === 401) throw new Error("Неверный ключ OPENAI_API_KEY.");
-    if (/quota|billing/i.test(msg)) throw new Error("На счёте OpenAI недостаточно средств. Пополните баланс.");
-    if (r.status === 404 || /model/i.test(msg)) throw new Error("Модель недоступна. Проверьте переменную OPENAI_MODEL.");
-    if (r.status === 429) throw new Error("Превышен лимит запросов к ИИ. Повторите через минуту.");
-    throw new Error("ИИ-сервис вернул ошибку (" + r.status + ").");
+    const e0 = Array.isArray(d) ? d[0]?.error : d?.error;
+    const msg = String(e0?.message || "");
+    console.log(p.name + " error", r.status, msg);
+    if (r.status === 401 || r.status === 403 || /api key/i.test(msg)) throw new Error("Неверный ключ " + p.keyVar + ".");
+    if (r.status === 429 || /quota|rate/i.test(msg)) throw new Error("Бесплатный лимит " + p.name + " исчерпан. Подождите минуту.");
+    if (r.status === 404 || /model/i.test(msg)) throw new Error("Модель недоступна. Проверьте переменную " + p.modelVar + ".");
+    throw new Error(p.name + " вернул ошибку (" + r.status + ").");
   }
   return d.choices?.[0]?.message?.content || "";
 }
 
+// Порядок: сначала бесплатные Gemini и Groq, потом платные Claude и OpenAI.
+// gatewayVar: Netlify сам подставляет ключ-заглушку для своего ИИ-шлюза и вместе с ним задаёт эту
+// переменную адреса. Если она задана, значит ключ не ваш, и такой сервис пропускается
+// (шлюз расходует кредиты Netlify, а при их нехватке Netlify может приостановить сайт).
+const PROVIDERS = [
+  { name: "Gemini", keyVar: "GEMINI_API_KEY", gatewayVar: "GOOGLE_GEMINI_BASE_URL", modelVar: "GEMINI_MODEL", model: "gemini-flash-latest", url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" },
+  { name: "Groq", keyVar: "GROQ_API_KEY", modelVar: "GROQ_MODEL", model: "openai/gpt-oss-120b", url: "https://api.groq.com/openai/v1/chat/completions" },
+  { name: "Claude", keyVar: "ANTHROPIC_API_KEY", gatewayVar: "ANTHROPIC_BASE_URL", run: (k, m) => callAnthropic(k, m) },
+  { name: "OpenAI", keyVar: "OPENAI_API_KEY", gatewayVar: "OPENAI_BASE_URL", modelVar: "OPENAI_MODEL", model: "gpt-4o-mini", url: "https://api.openai.com/v1/chat/completions" },
+];
+const ownKey = (p) => { const k = env(p.keyVar); return k && !(p.gatewayVar && env(p.gatewayVar)) ? k : null; };
+
+// Пробует сервисы по очереди: если один не ответил (лимит, сбой), запрос уходит к следующему.
+async function ask(messages) {
+  const list = PROVIDERS.map((p) => ({ p, key: ownKey(p) })).filter((x) => x.key);
+  console.log("AI providers:", list.map((x) => x.p.name).join(", ") || "none");
+  let first = null;
+  for (const { p, key } of list) {
+    try {
+      const text = p.run ? await p.run(key, messages) : await callCompat(p, key, messages);
+      if (text) return text;
+      first = first || new Error(p.name + " вернул пустой ответ.");
+    } catch (e) { first = first || e; }
+  }
+  throw first || new Error("ИИ-сервис недоступен.");
+}
+
 export default async (req, context) => {
   if (req.method !== "POST") return json({ error: "Метод не поддерживается" }, 405);
-  const ak = env("ANTHROPIC_API_KEY"), ok = env("OPENAI_API_KEY");
-  if (!ak && !ok) return json({ error: "На сервере не задан ключ ИИ (ANTHROPIC_API_KEY или OPENAI_API_KEY). После добавления ключа сделайте новый деплой." }, 500);
+  if (!PROVIDERS.some(ownKey))
+    return json({ error: "На сервере не задан ключ ИИ (GEMINI_API_KEY, GROQ_API_KEY, ANTHROPIC_API_KEY или OPENAI_API_KEY). После добавления ключа сделайте новый деплой." }, 500);
   const ip = context?.ip || req.headers.get("x-nf-client-connection-ip") || "anon";
   const lim = limited(ip);
   if (lim) return json({ error: lim }, 429);
@@ -91,7 +120,7 @@ export default async (req, context) => {
   const msgs = normalize(m);
   if (!msgs.length) return json({ error: "Некорректный запрос" }, 400);
   try {
-    const text = ak ? await callAnthropic(ak, msgs) : await callOpenAI(ok, msgs);
+    const text = await ask(msgs);
     return json({ text });
   } catch (e) {
     return json({ error: e.message || "ИИ-сервис недоступен. Попробуйте ещё раз." }, 502);
